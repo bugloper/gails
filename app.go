@@ -83,7 +83,6 @@ type App struct {
 	commands  []Command
 	observers []func(*Context, error)
 	draining  atomic.Bool
-	pool      sync.Pool
 	stdout    io.Writer
 }
 
@@ -124,7 +123,6 @@ func newApp(cfg config.Config, p Profile, opts []Option) *App {
 	if a.validator == nil {
 		a.validator = validate.New()
 	}
-	a.pool.New = func() any { return &Context{} }
 	return a
 }
 
@@ -203,13 +201,11 @@ func (a *App) Handler() http.Handler {
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.Handler().ServeHTTP(w, r) }
 
 func (a *App) dispatch(w http.ResponseWriter, r *http.Request) {
-	c := a.pool.Get().(*Context)
+	// A fresh Context per request, never pooled: it is a context.Context,
+	// and code it is passed to may use it after the handler returns
+	// (database/sql reads ctx.Err() from a goroutine after closing rows).
+	c := &Context{}
 	c.reset(a, w, r)
-	defer func() {
-		c.req = nil
-		c.rw = responseWriter{}
-		a.pool.Put(c)
-	}()
 
 	path := r.URL.EscapedPath()
 	if r.Method != http.MethodConnect && path != "*" {

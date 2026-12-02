@@ -224,6 +224,9 @@ func (v *Validator) buildPlan(t reflect.Type) (*plan, error) {
 		if tag == "-" {
 			continue
 		}
+		if _, isAssoc := sf.Tag.Lookup("orm"); isAssoc {
+			continue // ORM associations are not validated with their owner
+		}
 		fp := fieldPlan{index: sf.Index, name: displayName(sf), goName: sf.Name}
 		self := len(p.fields)
 		for _, part := range splitTag(tag) {

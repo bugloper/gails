@@ -1,0 +1,180 @@
+// Package dialect isolates database-specific SQL. Postgres is the only
+// implementation; the interface holds exactly what orm and migrate call, so
+// MySQL and SQLite can be added without touching either.
+package dialect
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// Dialect generates database-specific SQL.
+type Dialect interface {
+	// Name is the driver name registered with database/sql.
+	Name() string
+	// Placeholder returns the n-th (1-based) bind parameter.
+	Placeholder(n int) string
+	// QuoteIdent quotes an identifier, splitting on '.' for qualified names.
+	QuoteIdent(name string) string
+	// TranslateError maps driver errors to the constraint errors below; other
+	// errors are returned unchanged.
+	TranslateError(err error) error
+	// ColumnType returns the SQL type for a migration column type.
+	ColumnType(t ColumnType) (string, error)
+	// AutoIncrementPK is the column definition of an auto-generated integer key.
+	AutoIncrementPK() string
+	// TryLock takes a session-level advisory lock on conn without waiting;
+	// it reports false when another session holds it. Callers poll rather
+	// than block, because a session blocked inside a lock statement holds a
+	// snapshot that CREATE INDEX CONCURRENTLY would wait for (deadlock).
+	TryLock(ctx context.Context, conn *sql.Conn, key int64) (bool, error)
+	// Unlock releases a lock taken with TryLock.
+	Unlock(ctx context.Context, conn *sql.Conn, key int64) error
+}
+
+// ColumnType describes a column type in migrations.
+type ColumnType struct {
+	Kind      string // string, text, integer, bigint, float, decimal, boolean, date, datetime, uuid, json, jsonb, binary
+	Limit     int    // string length; 0 for the default
+	Precision int    // decimal
+	Scale     int    // decimal
+}
+
+// ConstraintError is a violated database constraint.
+type ConstraintError struct {
+	Kind       string // "unique", "foreign_key", "not_null", "check"
+	Constraint string
+	Table      string
+	Columns    []string // offending columns, when the database reports them
+	Err        error
+}
+
+func (e *ConstraintError) Error() string {
+	return fmt.Sprintf("%s constraint %q violated: %v", e.Kind, e.Constraint, e.Err)
+}
+
+func (e *ConstraintError) Unwrap() error { return e.Err }
+
+// Postgres is the PostgreSQL dialect, using the pgx stdlib driver.
+type Postgres struct{}
+
+// Name implements Dialect.
+func (Postgres) Name() string { return "pgx" }
+
+// Placeholder implements Dialect.
+func (Postgres) Placeholder(n int) string { return "$" + strconv.Itoa(n) }
+
+// QuoteIdent implements Dialect.
+func (Postgres) QuoteIdent(name string) string {
+	if !strings.ContainsAny(name, `."*`) {
+		return `"` + name + `"`
+	}
+	parts := strings.Split(name, ".")
+	for i, p := range parts {
+		if p == "*" {
+			continue
+		}
+		parts[i] = `"` + strings.ReplaceAll(p, `"`, `""`) + `"`
+	}
+	return strings.Join(parts, ".")
+}
+
+// TranslateError implements Dialect.
+func (Postgres) TranslateError(err error) error {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) {
+		return err
+	}
+	kind := map[string]string{"23505": "unique", "23503": "foreign_key", "23502": "not_null", "23514": "check"}[pg.Code]
+	if kind == "" {
+		return err
+	}
+	ce := &ConstraintError{Kind: kind, Constraint: pg.ConstraintName, Table: pg.TableName, Err: err}
+	if pg.ColumnName != "" {
+		ce.Columns = []string{pg.ColumnName}
+	} else if cols, ok := keyColumns(pg.Detail); ok {
+		ce.Columns = cols
+	}
+	return ce
+}
+
+// keyColumns extracts "a, b" from a detail like "Key (a, b)=(1, 2) already
+// exists." The values are deliberately not kept: they are user data.
+func keyColumns(detail string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(detail, "Key (")
+	if !ok {
+		return nil, false
+	}
+	cols, _, ok := strings.Cut(rest, ")=")
+	if !ok {
+		return nil, false
+	}
+	out := strings.Split(cols, ",")
+	for i := range out {
+		out[i] = strings.Trim(strings.TrimSpace(out[i]), `"`)
+	}
+	return out, true
+}
+
+// ColumnType implements Dialect.
+func (Postgres) ColumnType(t ColumnType) (string, error) {
+	switch t.Kind {
+	case "string":
+		if t.Limit > 0 {
+			return fmt.Sprintf("varchar(%d)", t.Limit), nil
+		}
+		return "varchar", nil
+	case "text":
+		return "text", nil
+	case "integer":
+		return "integer", nil
+	case "bigint", "references":
+		return "bigint", nil
+	case "float":
+		return "double precision", nil
+	case "decimal":
+		if t.Precision > 0 {
+			return fmt.Sprintf("numeric(%d,%d)", t.Precision, t.Scale), nil
+		}
+		return "numeric", nil
+	case "boolean":
+		return "boolean", nil
+	case "date":
+		return "date", nil
+	case "datetime", "timestamp":
+		return "timestamptz", nil
+	case "uuid":
+		return "uuid", nil
+	case "json":
+		return "json", nil
+	case "jsonb":
+		return "jsonb", nil
+	case "binary":
+		return "bytea", nil
+	}
+	return "", fmt.Errorf("dialect: unknown column type %q", t.Kind)
+}
+
+// AutoIncrementPK implements Dialect.
+func (Postgres) AutoIncrementPK() string {
+	return "bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+}
+
+// TryLock implements Dialect.
+func (Postgres) TryLock(ctx context.Context, conn *sql.Conn, key int64) (bool, error) {
+	var ok bool
+	err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", key).Scan(&ok)
+	return ok, err
+}
+
+// Unlock implements Dialect.
+func (Postgres) Unlock(ctx context.Context, conn *sql.Conn, key int64) error {
+	_, err := conn.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", key)
+	return err
+}

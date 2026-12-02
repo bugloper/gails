@@ -1,6 +1,8 @@
 # Gails ORM — Design
 
-Status: **Draft for review** · Implemented in Phase 2 · Related: ADR-0008 (database/sql + pgx), ADR-0009 (ORM type safety), ADR-0010 (migrations), ADR-0011 (discovery by codegen)
+Status: **Implemented (Phase 2)** · Related: ADR-0008 (database/sql + pgx), ADR-0009 (ORM type safety), ADR-0010 (migrations), ADR-0011 (discovery by codegen)
+
+This document describes the ORM as built. §11 lists where it differs from the draft reviewed before Phase 2.
 
 ## 1. Goals and non-goals
 
@@ -10,7 +12,7 @@ Status: **Draft for review** · Implemented in Phase 2 · Related: ADR-0008 (dat
 - **Results are typed by construction.** `Query[User]` returns `[]User`, never `[]any`.
 - **Predicates can be typed when you want them to be.** Generated column descriptors make `PostCols.Title.Eq(42)` a compile error.
 - No unsafe SQL construction. Values are always parameterized. Identifiers come from model metadata or are validated and quoted.
-- No reflection on the hot path when generated code is present. With no generated code, there's a working reflection fallback.
+- No reflection on the scan path when generated code is present. With no generated code, there's a working reflection fallback.
 - Respect `context.Context` cancellation everywhere.
 
 **Non-goals**
@@ -22,17 +24,16 @@ Status: **Draft for review** · Implemented in Phase 2 · Related: ADR-0008 (dat
 
 ## 2. What Go can and cannot guarantee at compile time
 
-We're honest about the limits:
-
 | Guarantee | Compile time? | How |
 |---|---|---|
 | Result element type | ✅ | `Query[T]` generics |
 | A predicate's field exists on the struct | ✅ with codegen | `PostCols.Title` is a generated identifier, so a typo won't compile |
 | A predicate's value type matches the field | ✅ with codegen | `Col[T, string].Eq(v string)` |
-| An association name exists | ✅ with codegen | `orm.Preload(PostAssoc.Comments)` |
-| The column exists **in the database** | ❌ | Checked at boot in dev/test (`orm.Check` compares model metadata with `information_schema`). `gails db:check` runs it in CI. |
-| String fragments `Where("age > ?", 18)` | ❌ | Runtime only: placeholder count checked, values parameterized |
-| Raw SQL `orm.SQL[T]` | ❌ | Runtime column→field mapping. Unmapped columns are an error. |
+| An association name exists | ✅ with codegen | `PostAssoc.Comments` |
+| A nested association belongs to the associated model | ❌ | `PostAssoc.Comments.Then(CommentAssoc.Author)` is checked when the query runs |
+| The column exists **in the database** | ❌ | `orm.Check` compares model metadata with `information_schema`; `db:check` runs it in CI |
+| SQL fragments `WhereSQL("age > ?", 18)` | ❌ | Runtime only: placeholder count checked, values parameterized |
+| Raw SQL `orm.SQL[R]` | ❌ | Runtime column→field mapping. Unmapped columns are an error. |
 
 ## 3. Defining models
 
@@ -40,130 +41,137 @@ We're honest about the limits:
 package models
 
 type User struct {
-    orm.Model                          // ID int64 `db:"id"`; CreatedAt, UpdatedAt time.Time
-    Name     string                    // column "name"   (snake_case of field name by convention)
+    orm.Model                              // ID int64; CreatedAt, UpdatedAt time.Time
+    Name     string                        // column "name" (snake_case of the field name)
     Email    string `db:"email_address"`
-    Age      int
-    Role     string `db:",default"`     // omit on INSERT when zero → DB default applies
-    Settings JSON[UserSettings]        // jsonb, typed via generic wrapper implementing Scanner/Valuer
-    Password string `db:"-"`           // not a column
+    Role     string `db:",default"`         // omitted on INSERT when zero, so the DB default applies
+    Settings orm.JSON[UserSettings]        // json/jsonb through a generic Scanner/Valuer
+    Password string `db:"-"`               // not a column
 
-    Posts   []Post   `orm:"has_many"`                        // fk = user_id by convention
+    Posts   []Post   `orm:"has_many"`                     // fk posts.user_id by convention
     Profile *Profile `orm:"has_one"`
     Teams   []Team   `orm:"many_to_many,join=memberships"`
 }
 
 type Post struct {
     orm.Model
-    orm.SoftDelete                     // DeletedAt *time.Time; default scope hides deleted rows
+    orm.SoftDelete                         // DeletedAt *time.Time; queries hide deleted rows
     UserID      int64
-    User        *User `orm:"belongs_to"`  // fk = UserID by convention
+    User        *User `orm:"belongs_to"`   // fk posts.user_id by convention
     Title       string
-    Published   bool
-    LockVersion int                    // name-based convention enables optimistic locking
+    LockVersion int                        // the column name enables optimistic locking
 }
 
-func (Post) TableName() string { return "articles" }   // optional override (default: "posts")
+func (Post) TableName() string { return "articles" } // optional (default: "posts")
 ```
 
 Conventions:
 
-- Table name: snake_case plural of the type name (`internal/naming`, with Rails' inflection rules and an irregulars table).
+- Table name: snake_case plural of the type name (`internal/naming`).
 - Column: the `db:"name"` tag, else the snake_case field name.
-- Primary key: `ID`. With `orm.UUIDModel`, `ID uuid.UUID` is a v7 UUID generated by our own 16-byte type, so there's no extra dependency.
-- Associations are opt-in through the `orm:` tag. Untagged struct and slice fields of model types are an error at metadata build time, so you can't silently ignore a forgotten tag.
+- Primary key: the `id` column. `orm.UUIDModel` makes it an `orm.UUID`, a v7 UUID generated by `Create` (our own 16-byte type, so no extra dependency).
+- Special columns by name: `created_at`/`updated_at` (set by writes), `deleted_at` (soft delete, must be `*time.Time`), `lock_version` (optimistic locking, an integer).
+- Associations are opt-in through the `orm:` tag. A field whose type is not a column type and has no tag is an error when the metadata is built, so a forgotten tag can't be silently ignored.
+- Times are scanned as UTC, so a record reads back with the same offset `Create` gave it, whatever the server's time zone.
 
-## 4. Metadata and the reflection budget
+## 4. Metadata, codegen and the reflection budget
 
 ```
-reflect.Type ──(once, sync.Map)──▶ *orm.meta{ table, columns[], pk, fields→index paths,
-                                              assocs[], hooks bitset, softDelete, lockCol }
+reflect.Type ──(once, sync.Map)──▶ *orm.meta{ table, fields (column, index path, type), pk,
+                                              created/updated/deleted/lock, assocs, quoted column lists }
 ```
 
-- Metadata is built on first use per type and cached in a write-once `sync.Map`, the same pattern `encoding/json` uses. Build errors (bad tags, unknown association) are returned on the first query **and** can be forced at boot with `orm.Register[User, Post, ...]()` emitted into `models_gen.go`, so mistakes surface at startup, not on the first request.
-- **Hot path with codegen:** `user_gen.go` implements `orm.Scannable`:
+- Metadata is built on first use per type and cached in a `sync.Map`, the pattern `encoding/json` uses. Association keys are resolved lazily (models can reference each other in any order). `orm.Register(models.All...)` builds and checks everything at boot, so mistakes surface at startup, not on the first request.
+- `gails generate models [dir]` (default `app/models`) writes one `models_gen.go` per package. A model is a struct embedding `orm.Model` or `orm.UUIDModel`, directly or through a struct of the same package; such a shared base is not itself a model. The file contains:
+  - `var All = []any{...}` for `orm.Register` and `db:check`;
+  - `<Model>Cols` with one `orm.Col[Model, FieldType]` per column;
+  - `<Model>Assoc` with one `orm.Assoc[Model]` per association;
+  - `ORMScanTargets`, implementing `orm.Scannable` with a switch from column name to `&m.Field`.
+- When the metadata for a `Scannable` type is built, the ORM calls `ORMScanTargets` with every column and checks that each pointer is the field reflection expects. A model edited without regenerating fails with "generated code ... is out of date; run gails generate models" instead of scanning into the wrong field. `gails generate models -check` fails CI when the file is stale.
+- **Without codegen** the scanner uses the cached field index paths and `reflect.Value.FieldByIndex`, with no per-row map allocation.
+- Writes use reflection in both cases. They're dominated by the round trip.
 
-  ```go
-  func (u *User) ORMColumns() []string                  { return userColumns }
-  func (u *User) ORMScanTargets(cols []string) []any    { /* switch on col → &u.Field */ }
-  func (u *User) ORMValues(cols []string) []any         { ... }
-  ```
-
-  `Query[T]` checks `any(*T).(orm.Scannable)` once per type and uses it, so there's no `reflect.Value` work per row.
-- **Fallback without codegen:** the cached field index paths plus `reflect.Value.FieldByIndex`, still with no per-row map allocation.
+Measured on an Apple M1 with Postgres 18 on localhost (bench/results/2026-12-02-phase2.md): scanning 100 rows costs the same with generated code as hand-written `database/sql` (≈ 152 µs, 1023 vs 1013 allocs); reflection adds a few percent. `Find` by id is within noise of a raw `QueryRow` (65 vs 42 allocs).
 
 ## 5. Query API
 
-`Query[T]` is an **immutable value**. Every builder method returns a new query, which makes scopes trivially safe to share and compose.
+`orm.Q[T]` is an **immutable value**. Every builder method returns a new query, which makes scopes safe to share and compose.
 
 ```go
-q := orm.Query[models.Post](db)
-
-posts, err := q.
-    Where(models.PostCols.Published.Eq(true)).          // typed (generated)
-    Where("created_at > ?", since).                     // string fragment; '?' rewritten per dialect
+posts, err := orm.Query[models.Post](db).
+    Where(models.PostCols.UserID.Eq(id)).                  // typed (generated)
+    WhereSQL("posts.created_at > ?", since).                // SQL fragment, '?' placeholders
     Order(models.PostCols.CreatedAt.Desc()).
     Limit(20).Offset(40).
-    Preload(models.PostAssoc.User, models.PostAssoc.Comments).
-    All(ctx)                                            // ([]Post, error)
+    Preload(models.PostAssoc.User, models.PostAssoc.Comments.Then(models.CommentAssoc.Author)).
+    All(ctx)                                                // ([]Post, error)
 ```
+
+Builder methods: `Where(conds...)`, `WhereSQL(frag, args...)`, `Order(orders...)`, `OrderSQL(spec)`, `Limit`, `Offset`, `Unscoped` (include soft-deleted rows), `ForUpdate`, `Distinct`, `Scope(fns...)`, `Preload(assocs...)`, `Joins(assocs...)`.
+
+Typed conditions: `Eq`, `NotEq`, `Gt`, `Gte`, `Lt`, `Lte`, `Like` (escape input with `orm.EscapeLike`), `In` (empty matches nothing), `IsNull`, `IsNotNull`; combined with `orm.And`, `orm.Or`, `orm.Not`, and `orm.SQLCond[T](frag, args...)` for a fragment inside them.
+
+SQL fragments use `?` placeholders, rewritten per dialect. A slice argument expands to a list (`"id IN (?)"`; an empty slice becomes `NULL`). `??` is a literal `?` for Postgres jsonb operators, and `?` inside quotes is left alone. A placeholder/argument count mismatch is an error.
 
 ### Terminal methods (all take `ctx`)
 
 | Method | Returns | Notes |
 |---|---|---|
 | `All(ctx)` | `[]T, error` | |
-| `Each(ctx)` | `iter.Seq2[T, error]` | Streams rows. Use for big result sets. |
-| `First(ctx)` / `Last(ctx)` | `T, error` | Ordered by PK when no order is set. `ErrNotFound` when there are no rows. |
-| `Find(ctx, id)` | `T, error` | `id` is `any` matching the PK type. Also accepts `string`, parsed to the PK type (handy for `c.Param("id")`). |
+| `Each(ctx)` | `iter.Seq2[T, error]` | Streams rows for big result sets. No `Preload`. |
+| `First(ctx)` / `Last(ctx)` | `T, error` | Ordered by PK when no order is set; `Last` reverses the order. `ErrNotFound` when there are no rows. |
+| `Find(ctx, id)` | `T, error` | `id` matches the PK type, or is a `string` parsed to it (`c.Param("id")`); an unparsable string is `ErrNotFound`. Keeps the query's conditions. |
 | `FindBy(ctx, conds...)` | `T, error` | |
-| `Count(ctx)` / `Exists(ctx)` | `int64` / `bool` | |
-| `UpdateAll(ctx, sets...)` | `int64, error` | `models.PostCols.Published.Set(true)`. Typed. |
-| `DeleteAll(ctx)` | `int64, error` | Respects soft delete. `HardDeleteAll` bypasses it. |
+| `Count(ctx)` / `Exists(ctx)` | `int64` / `bool` | `Count` ignores `Limit`/`Offset` and respects `Distinct`. |
+| `UpdateAll(ctx, sets...)` | `int64, error` | `models.PostCols.Views.Set(0)`. Typed. |
+| `DeleteAll(ctx)` | `int64, error` | Soft deletes when the model has `deleted_at`. `HardDeleteAll` bypasses it. |
 
 Functions where a method can't add a type parameter:
 
 ```go
-titles, err := orm.Pluck(ctx, q, models.PostCols.Title)           // []string
-n, err     := orm.Sum(ctx, q, models.OrderCols.TotalCents)         // int64
-rows, err  := orm.Select[PostSummary](ctx, q.Join(...))            // project into another struct
-rows, err  := orm.SQL[Report](ctx, db, `SELECT ... WHERE x = $1`, x) // raw escape hatch, still parameterized
+titles, err := orm.Pluck(ctx, q, models.PostCols.Title)              // []string
+rows, err   := orm.SQL[Report](ctx, db, `SELECT ... WHERE x = $1`, x) // raw, still parameterized
 ```
+
+`orm.SQL[R]` maps result columns onto any struct (no primary key needed) by the same column rules.
 
 ### Scopes
 
-Scopes are plain functions. Nothing magic is needed:
+Scopes are plain functions:
 
 ```go
-func Published(q orm.Q[Post]) orm.Q[Post] { return q.Where(PostCols.Published.Eq(true)) }
+func Published(q orm.Q[Post]) orm.Q[Post] { return q.Where(PostCols.PublishedAt.IsNotNull()) }
 
-orm.Query[Post](db).Scope(Published, Recent(7*24*time.Hour)).All(ctx)
+orm.Query[Post](db).Scope(Published, TaggedWith("go")).All(ctx)
 ```
 
 ### Identifier safety
 
-- Identifiers in typed predicates and orders come from metadata, and they're quoted by the dialect.
-- String APIs that take identifiers (`Order("created_at DESC")`, `Select("id", "title")`) parse into `ident [ASC|DESC] [NULLS FIRST|LAST]`, validate against `^[A-Za-z_][A-Za-z0-9_.]*$`, check against model columns when unqualified, and quote. Anything else is an error, never passed through.
-- Truly raw fragments need `orm.Raw("...")`, which is greppable in review.
+- Identifiers in typed conditions and orders come from metadata and are quoted by the dialect.
+- `OrderSQL("title DESC, created_at")` accepts only `column [ASC|DESC] [NULLS FIRST|LAST]` terms, comma-separated. Unqualified columns must belong to the model; `table.column` is allowed for joins. Everything is quoted; anything else is an error before the query is sent.
+- `WhereSQL` and `SQLCond` fragments are SQL by design, and the only place raw SQL enters a query: greppable in review.
 
 ## 6. Writes, callbacks, validation
 
 ```go
-err := orm.Create(ctx, db, &user)                       // INSERT ... RETURNING id, created_at, updated_at, <defaults>
-err := orm.Update(ctx, db, &user)                       // all columns
-err := orm.Update(ctx, db, &user, UserCols.Name, UserCols.Email) // only these
-err := orm.Delete(ctx, db, &post)                       // soft if SoftDelete embedded
-err := orm.InsertAll(ctx, db, users)                    // single multi-row INSERT, batched at 65535 params
-err := orm.Upsert(ctx, db, &u, orm.OnConflict(UserCols.Email).DoUpdate(UserCols.Name))
+err := orm.Create(ctx, db, &user)               // INSERT ... RETURNING every column
+err := orm.Update(ctx, db, &user)               // every column except pk/created_at/deleted_at
+err := orm.Update(ctx, db, &user, UserCols.Name) // only these (plus updated_at)
+err := orm.Delete(ctx, db, &post)               // soft when the model has deleted_at
+err := orm.HardDelete(ctx, db, &post)
+err := orm.InsertAll(ctx, db, users)            // multi-row INSERT, batched under 65535 params, rows read back
+err := orm.Upsert(ctx, db, &tag, TagCols.Name)  // ON CONFLICT (name) DO UPDATE the other columns
+err := orm.Load(ctx, db, &post, PostAssoc.Comments)
 ```
 
-Writes are package functions, not methods on the model, so models stay plain data and nothing has to embed a DB handle.
+Writes are package functions, not methods on the model, so models stay plain data and nothing has to embed a DB handle. Every write reads the row back (`RETURNING`), so database defaults and generated keys land in the struct.
 
-**Callback order** mirrors Rails, implemented through optional interfaces on `*T` that are detected once and stored in the metadata bitset:
+**Callback order** mirrors Rails, through optional interfaces on `*T`:
 
 ```
 Validate → BeforeSave → BeforeCreate|BeforeUpdate → SQL → AfterCreate|AfterUpdate → AfterSave
-                                                              └─ AfterCommit (queued on the tx, run after COMMIT)
+                                                              └─ AfterCommit (after the outermost COMMIT, or right away outside a transaction)
+Delete: BeforeDelete → SQL → AfterDelete
 ```
 
 ```go
@@ -175,70 +183,91 @@ func (u *User) Validate(ctx context.Context) error {   // cross-field rules in p
 }
 ```
 
-The `validate:"..."` tags on models run first, then `Validate(ctx)`. A callback error aborts the operation and, inside a transaction, rolls it back.
+The `validate:"..."` tags run first, then `Validate(ctx)`. Association fields are skipped by the validator. A callback error aborts the write. `AfterCommit` cannot fail the write; use it for side effects such as enqueuing jobs.
 
-**Model validation vs request validation** are separate on purpose: request structs (`CreateUserRequest`) validate input shape, and model validation protects invariants. They share the `validate` engine and the `validate.Errors` type, which maps to 422.
+**Model validation vs request validation** are separate on purpose: request structs validate input shape, and model validation protects invariants. They share the `validate` engine and the `validate.Errors` type, which renders as 422.
 
-**Uniqueness** is enforced by a unique index. The dialect translates the DB error (`23505`) into `*orm.UniqueViolation{Constraint, Columns}`, which the error handler maps to a 422 field error. We don't do Rails' race-prone `SELECT`-then-`INSERT` uniqueness validation.
+**Constraint errors.** The dialect translates unique, foreign key, not-null and check violations into `*orm.ConstraintError{Kind, Constraint, Table, Columns}` (`orm.IsUnique(err)`). It renders as a 422 field error on the offending column (`taken`, `invalid_reference`, `required`, `invalid`), never echoing the value. We don't do Rails' race-prone `SELECT`-then-`INSERT` uniqueness validation.
 
-**Optimistic locking:** when `LockVersion` is present, `UPDATE ... SET lock_version = lock_version + 1 WHERE id = $1 AND lock_version = $2`. Zero rows affected returns `orm.ErrStaleObject` (409).
+**Optimistic locking:** with a `lock_version` column, `Update` runs `... SET lock_version = lock_version + 1 WHERE id = $1 AND lock_version = $2`. No row updated returns `orm.ErrStaleObject` (409); a missing row is `orm.ErrNotFound` (404).
 
 ## 7. Associations and eager loading
 
-| Kind | Tag | Load query |
-|---|---|---|
-| belongs_to | `orm:"belongs_to"` (fk `<Field>ID`) | `SELECT * FROM users WHERE id IN (...)` |
-| has_one | `orm:"has_one"` (fk `<owner>_id`) | `... WHERE user_id IN (...)` |
-| has_many | `orm:"has_many"` | same, grouped |
-| many_to_many | `orm:"many_to_many,join=memberships"` | join-table query, grouped |
+| Kind | Tag | Default keys | Load query |
+|---|---|---|---|
+| belongs_to | `orm:"belongs_to"` | owner `<field>_id` → target `id` | `... FROM users WHERE users.id IN (...)` |
+| has_one | `orm:"has_one"` | owner `id` → target `<owner>_id` | `... WHERE profiles.user_id IN (...)` |
+| has_many | `orm:"has_many"` | same | same, grouped |
+| many_to_many | `orm:"many_to_many"` | join table: both plural names, sorted, joined by `_` (`posts_tags`) | target `INNER JOIN` join table, grouped |
 
-Overrides: `fk=author_id`, `pk=uuid`, `join=...`, `order=position`.
+Overrides: `fk=` (the foreign key column), `pk=` (the referenced key), `join=` (join table), `target_fk=` (the join table's column for the target).
 
-- `Preload(assocs...)` runs **one extra query per association level** (no JOIN fan-out), batched in chunks of 1,000 IDs. Nested: `Preload(PostAssoc.Comments.Then(CommentAssoc.Author))`.
-- `orm.Load(ctx, db, &user, UserAssoc.Posts)` loads on demand, explicitly.
-- `Joins(PostAssoc.User)` generates an INNER JOIN for filtering. It doesn't hydrate.
-- Association writes in v1 are explicit: set `post.UserID` and `orm.Create(...)`. No nested autosave.
+- `Preload(assocs...)` runs **one extra query per association level** (no JOIN fan-out), batched in chunks of 1,000 keys, ordered by the target's primary key, and skipping soft-deleted targets. Paths share work: preloading `Posts.Comments` and `Posts.Tags` loads posts once. A belongs_to target shared by several owners is loaded once and shared.
+- has_many and many_to_many fields are set to an empty, non-nil slice when there are no rows, so they encode as `[]`.
+- `orm.Load(ctx, db, &rec, assocs...)` loads on demand, explicitly.
+- `Joins(assocs...)` generates an INNER JOIN for filtering. It doesn't hydrate.
+- Association writes are explicit: set `post.UserID` and `orm.Create(...)`. No nested autosave.
 
-## 8. Transactions, connections, prepared statements
+## 8. Connections, transactions, lifecycle
 
 ```go
-err := db.Tx(ctx, func(tx *orm.DB) error {       // tx is an *orm.DB, so all APIs work unchanged
+db, err := orm.Open(cfg.Database)                  // pgx stdlib driver; pool settings from config
+app.Hook(gails.Hook{Name: "database", OnStart: db.Ping, OnStop: db.Shutdown})
+
+err := db.Tx(ctx, func(tx *orm.DB) error {       // tx is an *orm.DB, so every API works unchanged
     if err := orm.Create(ctx, tx, &order); err != nil { return err }
     return tx.Tx(ctx, func(sp *orm.DB) error { ... }) // nested → SAVEPOINT
 })
 ```
 
-- `*orm.DB` wraps `*sql.DB` or `*sql.Tx` behind a small unexported executor interface.
-- Panics inside `Tx` roll back and re-panic. Errors roll back. `AfterCommit` hooks run only after a successful outermost commit.
-- Pool settings (`MaxOpenConns`, `MaxIdleConns`, `ConnMaxLifetime`, `ConnMaxIdleTime`) are typed fields in `config.Database` with production-safe defaults.
-- Prepared statements: pgx's stdlib driver caches statements by default. `config.Database.StatementCache = "describe"|"none"` supports PgBouncer transaction mode.
-- Observability: every query is timed and logged at debug level with its SQL and parameter count, **never parameter values**. A query hook interface feeds metrics and tracing.
+- The `orm` package does not import `gails`. The app wires its lifecycle with a hook, which keeps the dependency direction of architecture.md §4.
+- `*orm.DB` wraps `*sql.DB` or `*sql.Tx` behind a small executor interface.
+- `Tx` rolls back on error or panic (re-panicking). Nested `Tx` uses savepoints, and `AfterCommit` hooks queued inside a rolled-back savepoint are dropped. `db.Begin(ctx)` / `Commit()` / `Rollback()` are there when a callback shape doesn't fit.
+- `db.BeginForTest(ctx)` is `Begin` for tests wrapped in a rolled-back transaction (`gailstest.DB`). Inside it, each ORM write that isn't in an explicit `Tx` runs in its own savepoint, so a write that fails on purpose leaves the transaction usable, as it would in autocommit mode. Rails does the same.
+- Pool settings (`MaxOpenConns`, `MaxIdleConns`, `ConnMaxLifetime`, `ConnMaxIdleTime`) are typed fields in `config.Database`. `DATABASE_URL` sets the URL.
+- Observability: every query is timed and logged at debug level with its SQL and argument count, **never argument values**.
+- `orm.Check(ctx, db, models...)` reports every mismatch between models and the live schema: missing tables, columns and join tables, and nullable columns mapped to fields that can't hold NULL.
 
 ## 9. Dialects
 
 ```go
 type Dialect interface {
-    Name() string
-    Placeholder(n int) string                    // $1 vs ?
-    QuoteIdent(string) string
-    SupportsReturning() bool
-    TranslateError(error) error                  // unique/fk/not-null → orm error types
-    // DDL hooks used by migrate:
-    ColumnType(migrate.ColumnSpec) (string, error)
-    ...
+    Name() string                         // database/sql driver name
+    Placeholder(n int) string             // $1
+    QuoteIdent(name string) string        // "table"."column"
+    TranslateError(err error) error       // → *dialect.ConstraintError
+    ColumnType(t ColumnType) (string, error) // migration types → SQL types
+    AutoIncrementPK() string
+    TryLock(ctx, conn, key) (bool, error) // advisory lock for migrations
+    Unlock(ctx, conn, key) error
 }
 ```
 
-Postgres is the only implementation in Phases 2–5. The interface is kept to what migrate and orm actually call.
+Postgres is the only implementation in Phases 2–5. The interface holds only what `orm` and `migrate` call.
 
-## 10. Delivery slices (Phase 2)
+## 10. Delivery slices (Phase 2) — all delivered
 
 1. Connection, `*orm.DB`, `Tx`, the Postgres dialect, and error translation.
-2. Metadata (reflection), `Query[T]` with `Where` string, `Order`/`Limit`/`Offset`, `All`/`First`/`Find`/`Count`/`Exists`.
+2. Metadata (reflection), `Q[T]` with `Where`/`WhereSQL`, `Order`/`OrderSQL`/`Limit`/`Offset`, `All`/`First`/`Last`/`Find`/`Count`/`Exists`.
 3. `Create`/`Update`/`Delete`, timestamps, callbacks, validation integration.
 4. Codegen: `Cols`, `Assoc`, scanners. Typed predicates.
 5. Associations + `Preload` / `Load` / `Joins`.
-6. Soft delete, optimistic locking, `InsertAll`/`Upsert`/`UpdateAll`, `Pluck`/`Select`/`SQL`.
-7. `orm.Check` schema verification and benchmarks (scan path with vs without codegen, vs sqlx/pgx baseline).
+6. Soft delete, optimistic locking, `InsertAll`/`Upsert`/`UpdateAll`, `Pluck`/`SQL`.
+7. `orm.Check` and benchmarks (scan path with vs without codegen, vs raw `database/sql`).
 
-Each slice ships with tests against a real Postgres (testcontainers aren't needed; tests use `GAILS_TEST_DATABASE_URL`, and the suite skips with a clear message when it's unset).
+Tests run against a real Postgres from `GAILS_TEST_DATABASE_URL`. They skip with a message when it's unset, and `scripts/check.sh` refuses to pass without it.
+
+## 11. Changes from the reviewed draft
+
+| Draft | Built | Why |
+|---|---|---|
+| `orm.Attach(app, cfg)` | `orm.Open` + `app.Hook(...)` | `orm` importing `gails` would invert the dependency rule; the hook is one line in `main.go`. |
+| `Where(...)` taking typed conditions or strings | `Where(conds...)` typed, `WhereSQL(frag, args...)` | A single variadic `any` parameter loses the type checking that is the point of typed conditions. |
+| `Order("created_at DESC")` | `Order(orders...)` typed, `OrderSQL(spec)` validated | Same reason. |
+| `orm.Raw(...)` | `WhereSQL` / `SQLCond` | One spelling for raw fragments. |
+| `orm.Sum`, `orm.Select[R]` | Not built; `orm.SQL[R]` covers projections and aggregates | Not needed by Phase 2 or the examples; easy to add with a real use. |
+| `orm.Upsert(ctx, db, &u, orm.OnConflict(...).DoUpdate(...))` | `orm.Upsert(ctx, db, &u, conflictCols...)`, updating every other column except `created_at` | The simple form covered every use; a builder can come later. |
+| `*orm.UniqueViolation` | `*orm.ConstraintError{Kind: "unique", ...}` + `orm.IsUnique` | One type for all constraint kinds, each rendering as 422. |
+| `orm.Register[User, Post]()` | `orm.Register(models.All...)` | Variadic generics don't exist; the generated `All` keeps it to one line. |
+| `user_gen.go` per model with `ORMColumns`/`ORMValues` | One `models_gen.go` per package with `ORMScanTargets` | Writes are round-trip bound; only scanning benefited from codegen. |
+| `order=` association option, `config.Database.StatementCache`, a query hook interface | Not built | No Phase 2 need. |

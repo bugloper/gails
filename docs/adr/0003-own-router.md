@@ -11,3 +11,6 @@ Implement a segment trie. Lookup priority is static > constrained param > param 
 ## Consequences
 - We own correctness and security. Mitigation: port ServeMux's path-cleaning tests, fuzz the router, and benchmark it.
 - Route conflicts (two routes with the same shape) are detected at registration and panic at boot with both definitions named.
+
+## Amendment (2026-12-02, Phase 2)
+Params live in fixed-size arrays inside the per-request Context, which is no longer pooled (see the ADR-0004 amendment). A request costs one allocation for the Context and none in the router.

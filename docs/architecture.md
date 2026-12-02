@@ -116,7 +116,7 @@ gails/                      root facade: App, Config wiring, Context, Router, Re
 ├── websocket/              (Phase 5; evaluate coder/websocket vs own)
 ├── gailstest/              test app, request builders, assertions, DB tx helpers
 ├── cmd/gails/              the CLI
-├── internal/gen/           generator templates, safe file editing, Go AST helpers
+├── internal/gen/           generators (ormgen: model code), safe file editing, Go AST helpers
 ├── internal/naming/        pluralize, snake/camel, table names
 ├── examples/               blog-api, blog, saas-api
 └── bench/                  comparative benchmarks (separate module)
@@ -157,10 +157,15 @@ flowchart TD
         dialect[orm/dialect]
         orm --> dialect
         orm --> validate
+        orm --> config
+        orm --> problem
         orm --> naming
+        migrate --> orm
         migrate --> dialect
         migrate --> naming
+        migrate --> config
     end
+    migrate --> gails
 
     subgraph L4[Capabilities: imported by the app, never by gails root]
         auth --> orm
@@ -173,15 +178,14 @@ flowchart TD
         storage
     end
 
-    gailstest --> gails
-    gailstest --> orm
+    gailstest
     cli[cmd/gails] --> gen[internal/gen]
     gen --> naming
 ```
 
 Key rules:
 
-1. **The `gails` root never imports `orm`, `migrate`, `jobs`, `cache`, or `auth`.** The app wires them in (generated `main.go`), so an API binary without a database doesn't link a database stack.
+1. **The `gails` root never imports `orm`, `migrate`, `jobs`, `cache`, or `auth`.** The app wires them in (generated `main.go`), so an API binary without a database doesn't link a database stack. `migrate` imports the root only for the `gails.Command` type. `gailstest` imports no Gails package (`gailstest.DB` is generic over the handle), so tests of an app without a database don't link a driver either. depcheck asserts that the root, `gailstest` and `examples/todo-api` link no pgx.
 2. **Full-stack packages (`view`, `session`, `asset`) don't import `gails`.** They're plain `net/http` and `html/template` components. The root imports them and constructs them only in `gails.New()`. `gails.NewAPI()` never calls their constructors. That's what "not initialized" means, and a test asserts it (roadmap, Phase 1).
 3. **Middleware is `func(http.Handler) http.Handler`** (ADR-0002), so `middleware/` doesn't import `gails` and there's no cycle. Any chi or otelhttp middleware works unchanged.
 4. **Packages hold no mutable global state.** The one deliberate exception is the per-`reflect.Type` metadata cache in `orm` and `validate`. Like `encoding/json`'s, it's write-once and safe for concurrent use.
@@ -222,7 +226,7 @@ sequenceDiagram
 Lifecycle rules:
 
 - **Construction is pure.** `New`/`NewAPI` and route drawing do no I/O. That makes `routes` and `--help` instant and lets tests build the whole app without a database.
-- **Hooks, not a `Component` interface.** `app.OnStart(func(ctx) error)` and `app.OnStop(func(ctx) error)` are all we need. Packages that need lifecycle expose helpers like `orm.Attach(app, db)` that register both hooks. If a real need appears we can add an interface later. Removing one would be a breaking change, so we don't start with it.
+- **Hooks, not a `Component` interface.** `app.OnStart(func(ctx) error)` and `app.OnStop(func(ctx) error)` are all we need. Packages that need lifecycle expose the functions to register, and the app wires them: `app.Hook(gails.Hook{Name: "database", OnStart: db.Ping, OnStop: db.Shutdown})`. (The draft had `orm.Attach(app, db)`; it would make `orm` import `gails`.) If a real need appears we can add an interface later. Removing one would be a breaking change, so we don't start with it.
 - **`context.Context` flows from `Run`.** The base context is cancelled on shutdown signal. Request contexts derive from `http.Server.BaseContext`, so long-running handlers and job workers see cancellation.
 - **Startup is bounded.** OnStart hooks share a startup timeout (default 30s).
 
@@ -318,8 +322,10 @@ import (
     "github.com/gails/gails/migrate"
 
     "blog/app/controllers"
+    "blog/app/models"
     appconfig "blog/config"
     "blog/db/migrations"
+    "blog/db/seeds"
 )
 
 func main() {
@@ -328,11 +334,21 @@ func main() {
         log.Fatal(err)
     }
 
-    app := gails.NewAPI(cfg)
-    db := orm.Attach(app, cfg.Database)             // registers OnStart (open+ping) / OnStop (close)
-    app.AddCommands(migrate.Commands(db, migrations.All)...)
+    if err := orm.Register(models.All...); err != nil { // model metadata checked at boot
+        log.Fatal(err)
+    }
+    db, err := orm.Open(cfg.Database)               // lazy: no connection until first use
+    if err != nil {
+        log.Fatal(err)
+    }
 
-    appconfig.Routes(app.Router(), controllers.New(db, app.Logger()))
+    app := gails.NewAPI(cfg)
+    app.Hook(gails.Hook{Name: "database", OnStart: db.Ping, OnStop: db.Shutdown})
+    app.AddCommands(migrate.Commands(migrate.Setup{
+        Config: cfg, DB: db, Migrations: migrations.All, Models: models.All, Seed: seeds.Run,
+    })...)
+
+    appconfig.Routes(app, controllers.New(db))
 
     if err := app.Run(); err != nil {
         log.Fatal(err)
@@ -459,13 +475,13 @@ The central error handler maps known sentinels (`orm.ErrNotFound`, `validate.Err
 
 ```go
 func TestCreatePost(t *testing.T) {
-    app := gailstest.New(t, build(testConfig))      // drives the real app in-process via httptest
-    db := gailstest.DB(t, app)                      // Phase 2: wraps the test in a rolled-back transaction
+    tx := gailstest.DB(t, testDB)                   // a transaction rolled back when the test ends
+    app := gailstest.New(t, build(testConfig, tx))  // drives the real app in-process via httptest
 
-    app.Post("/posts", gailstest.JSON{"title": "Hello", "body": "..."}).
+    app.Post("/posts", gailstest.JSON{"user_id": userID, "title": "Hello", "body": "..."}).
         AssertStatus(http.StatusCreated).
         AssertJSONPath("title", "Hello")
-    gailstest.AssertCount[models.Post](t, db, 1)    // Phase 2
+    if n, _ := orm.Query[models.Post](tx).Count(ctx); n != 1 { t.Fatalf("posts = %d", n) }
 }
 ```
 

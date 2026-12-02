@@ -26,10 +26,22 @@ const (
 
 // Config is the complete application configuration.
 type Config struct {
-	Env     Environment
-	AppName string
-	Server  Server
-	Log     Log
+	Env      Environment
+	AppName  string
+	Server   Server
+	Log      Log
+	Database Database
+}
+
+// Database configures the connection pool. URL is a PostgreSQL connection
+// string (postgres://user:pass@host:5432/name?sslmode=...); it is usually
+// set with DATABASE_URL. Applications without a database leave it empty.
+type Database struct {
+	URL             string
+	MaxOpenConns    int
+	MaxIdleConns    int
+	ConnMaxLifetime time.Duration
+	ConnMaxIdleTime time.Duration
 }
 
 // Server configures the HTTP server and its lifecycle.
@@ -81,6 +93,12 @@ func Default(env Environment) Config {
 			MaxBodyBytes:      10 << 20,
 		},
 		Log: Log{Level: slog.LevelDebug, Format: "text"},
+		Database: Database{
+			MaxOpenConns:    25,
+			MaxIdleConns:    25,
+			ConnMaxLifetime: 30 * time.Minute,
+			ConnMaxIdleTime: 5 * time.Minute,
+		},
 	}
 	switch env {
 	case Production:
@@ -127,6 +145,7 @@ func LoadFrom(env Environment, envs Environments, lookup func(string) (string, b
 	str("GAILS_APP_NAME", &c.AppName)
 	str("HOST", &c.Server.Host)
 	str("GAILS_LOG_FORMAT", &c.Log.Format)
+	str("DATABASE_URL", &c.Database.URL)
 	if v, ok := lookup("PORT"); ok {
 		p, err := strconv.Atoi(v)
 		if err != nil {
@@ -178,6 +197,12 @@ func (c Config) Validate() error {
 	}
 	if c.Server.MaxBodyBytes < 0 {
 		add("server.max_body_bytes: must not be negative")
+	}
+	if c.Database.MaxOpenConns < 0 || c.Database.MaxIdleConns < 0 {
+		add("database: pool sizes must not be negative")
+	}
+	if c.Database.MaxOpenConns > 0 && c.Database.MaxIdleConns > c.Database.MaxOpenConns {
+		add("database.max_idle_conns (%d) exceeds max_open_conns (%d)", c.Database.MaxIdleConns, c.Database.MaxOpenConns)
 	}
 	if c.Log.Format != "text" && c.Log.Format != "json" {
 		add("log.format: %q is not one of text, json", c.Log.Format)

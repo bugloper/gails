@@ -25,9 +25,9 @@ type contextKey struct{}
 // and response, and implements context.Context by delegating to the
 // request's context, so it can be passed directly to anything taking a ctx.
 //
-// Contexts are pooled and reused: do not keep a *Context after the handler
-// returns. Goroutines that outlive the request must copy what they need, and
-// use context.WithoutCancel(c) for a context.
+// A Context is cancelled when the request ends. Goroutines that outlive the
+// request should use context.WithoutCancel(c), and must not write the
+// response.
 type Context struct {
 	app    *App
 	req    *http.Request
@@ -36,6 +36,11 @@ type Context struct {
 	params []string // unescaped values, aligned with route.paramNames
 	m      matcher
 	query  url.Values
+
+	// Backing arrays so typical routes need no allocation beyond the
+	// Context itself.
+	paramBuf [8]string
+	matchBuf [8]string
 }
 
 func (c *Context) reset(a *App, w http.ResponseWriter, r *http.Request) {
@@ -43,8 +48,8 @@ func (c *Context) reset(a *App, w http.ResponseWriter, r *http.Request) {
 	c.req = r
 	c.rw = responseWriter{ResponseWriter: w, head: r.Method == http.MethodHead}
 	c.route = nil
-	c.params = c.params[:0]
-	c.m = matcher{method: r.Method, params: c.m.params[:0]}
+	c.params = c.paramBuf[:0]
+	c.m = matcher{method: r.Method, params: c.matchBuf[:0]}
 	c.query = nil
 }
 

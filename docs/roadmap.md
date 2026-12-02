@@ -23,7 +23,7 @@ Deliverables: architecture.md, orm.md, cli.md, roadmap.md, and ADRs 0001–0014.
 | 1.3 | `problem`: error type, RFC 9457 rendering, sentinel mapping | `problem` | unit |
 | 1.4 | Router: trie with static > param > catch-all priority, `{id}`, `{path...}`, constraints (`int`, `uuid`, regex), 404/405 + `Allow`, automatic HEAD/OPTIONS, path cleaning + redirect, named routes, `URL()` reverse generation, route table | root | unit + **fuzz** + benchmarks |
 | 1.5 | Groups, `Namespace`, `Resources`/`Resource` with interface-detected actions, nesting, `Only`/`Except` | root | unit |
-| 1.6 | `Context`: params, query, headers, cookies, `Bind[T]` (JSON + form + query, with size limit, unknown-field policy, validation), responses (JSON/HTML/Text/Redirect/File/Attachment/NoContent), `context.Context` implementation, pooled allocation | root | unit + allocation benchmarks |
+| 1.6 | `Context`: params, query, headers, cookies, `Bind[T]` (JSON + form + query, with size limit, unknown-field policy, validation), responses (JSON/HTML/Text/Redirect/File/Attachment/NoContent), `context.Context` implementation, pooled allocation (dropped in Phase 2, ADR-0004 amendment) | root | unit + allocation benchmarks |
 | 1.7 | `validate`: tag rules (required, min, max, len, email, oneof, url, uuid, regexp-free set), nested structs/slices, custom rules per `Validator`, `Validate() error` hook, `Errors` type | `validate` | unit |
 | 1.8 | `middleware`: RequestID, Recover, Logger (slog), CORS, Timeout, BodyLimit, SecureHeaders, Compress (gzip), RateLimit (in-memory token bucket, keyed), IPFilter | `middleware` | unit each |
 | 1.9 | App lifecycle: `New`/`NewAPI`, profiles, `OnStart`/`OnStop`, `Run` with command dispatch (`server`, `routes`), signal handling, graceful shutdown, readiness, `/up` health check | root | unit + process-level shutdown test |
@@ -45,9 +45,22 @@ Out of Phase 1: DB, CLI generators, views. `Context.Render` doesn't exist yet. I
 - 1.13 benchmarks live in `bench/` inside the main module, since they need no third-party framework until the Phase 6 comparisons.
 - `Group` takes a path prefix (`Group("/admin", fn)`, `""` for none), matching the brief's example.
 
-## Phase 2: Database and ORM → CRUD on Postgres
+## Phase 2: Database and ORM → CRUD on Postgres ✅ (2026-12-02)
 
 The ORM slices are listed in [orm.md §10](orm.md#10-delivery-slices-phase-2). Plus: `migrate` engine + DDL builder + locking + `db:*` commands inside the app binary, `orm.Attach` lifecycle wiring, `gailstest.DB` transaction-per-test, and model validation. **Deliverable:** `examples/blog-api` (users, posts, comments, tags; pagination/filtering; no auth yet).
+
+**Phase 2 outcome:**
+- All seven ORM slices, the `migrate` package with the ten `db:*` commands, `gailstest.DB`, and `examples/blog-api` are implemented.
+- Tests run against PostgreSQL 18: ORM, migrations (including two migrators racing and a failing migration), generated code (golden file plus a runtime agreement test), and the blog API end to end. The blog API was also smoke-tested as a binary: create → migrate → seed → serve → shutdown → drop.
+- `scripts/check.sh` now requires `GAILS_TEST_DATABASE_URL`, checks that generated code is current, and passes, with govulncheck clean.
+- Benchmarks are in `bench/results/2026-12-02-phase2.md`. With generated scanners, a 100-row scan matches hand-written `database/sql`.
+
+**Deviations from the plan above:**
+- No `orm.Attach`. Apps register `app.Hook(gails.Hook{Name: "database", OnStart: db.Ping, OnStop: db.Shutdown})`, so `orm` doesn't import `gails`. orm.md §11 lists every API change from the draft.
+- `gails generate models [-check]` and a minimal `cmd/gails` arrived here (Phase 3 planned the CLI), because the example and the gate need the generated code. Migrations are listed by hand until the Phase 3 registry generator.
+- Phase 1 fix: `Context` is no longer pooled (ADR-0004 amendment). The blog API's `-race` tests caught `database/sql` reading a recycled Context after the handler returned.
+- Added beyond the plan: `db:schema:dump`; `orm.DB.BeginForTest`, so a write a test makes fail on purpose doesn't abort the test transaction (Rails' behavior); and timestamps scanned as UTC regardless of the server's zone.
+- The migration lock polls `pg_try_advisory_lock` instead of blocking (ADR-0010 amendment): blocking deadlocked with `CREATE INDEX CONCURRENTLY`.
 
 ## Phase 3: CLI and generators → Rails workflow
 

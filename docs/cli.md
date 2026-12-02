@@ -1,6 +1,6 @@
 # Gails CLI — Specification
 
-Status: **Draft for review** · Related: ADR-0013
+Status: **Draft for review**; the database commands and `gails generate models` are implemented (Phase 2) · Related: ADR-0013
 
 ## 1. Two binaries, one experience
 
@@ -37,16 +37,19 @@ The parser is stdlib `flag` with a small subcommand dispatcher. Help output foll
 
 ### Database (executed inside the app binary)
 
+Implemented in Phase 2 by `migrate.Commands(migrate.Setup{...})`. Flags take one or two dashes (Go `flag`).
+
 | Command | Behavior |
 |---|---|
-| `db:create` / `db:drop` | Creates or drops the configured database, connecting to the `postgres` maintenance DB. `db:drop` refuses to run in production without `--force-production`. |
-| `db:migrate [--to VERSION]` | Takes an advisory lock (`pg_advisory_lock(hash("gails_migrations"))`), applies pending migrations in version order, each in its own transaction unless marked `NoTransaction`, records them in `schema_migrations`, then dumps `db/schema.sql` in development. |
-| `db:rollback [--step N]` | Reverts the last N applied migrations. Fails clearly if one is irreversible. |
-| `db:status` | `up/down  version  name`, plus migrations recorded in the DB that are missing from the code (flagged). |
-| `db:seed` | Runs `db/seeds.Run(ctx, db)`. |
-| `db:reset` | drop → create → migrate → seed. Refuses in production. |
-| `db:check` | Compares model metadata with the live schema (missing tables, columns, type mismatches). Non-zero exit on drift. Meant for CI. |
-| `db:schema:load` | Loads `db/schema.sql` into an empty database. Faster than replaying migrations for tests and CI. |
+| `db:create` / `db:drop` | Creates or drops the configured database, connecting to the `postgres` maintenance DB. Needs `DATABASE_URL` as a `postgres://` URL. `db:drop` refuses to run in production without `-force-production`. |
+| `db:migrate [-to VERSION]` | Takes the migration advisory lock, applies pending migrations in version order, each in its own transaction unless marked `NoTransaction`, records them in `schema_migrations`, then dumps `db/schema.sql` in development (a warning if `pg_dump` is missing). A waiting migrator polls `pg_try_advisory_lock` rather than blocking in `pg_advisory_lock`, so `CREATE INDEX CONCURRENTLY` in one deploy can't deadlock with another deploy's lock wait (ADR-0010 amendment). A failed statement is reported with the migration and the SQL. |
+| `db:rollback [-step N]` | Reverts the last N applied migrations (default 1), running `Down` or the derived reverse of `Up`. Fails before running anything if one is irreversible. |
+| `db:status [-json]` | `up/down  version  name`, plus versions recorded in the DB that are missing from the code (flagged). |
+| `db:seed` | Runs `Setup.Seed(ctx, db)` in a transaction. |
+| `db:reset` | drop → create → migrate → seed (seed only when configured). Refuses in production. |
+| `db:check` | Fails on pending migrations, applied versions missing from the code, and model/schema drift (`orm.Check`: missing tables, columns, join tables; nullable columns mapped to non-nullable fields). Meant for CI. |
+| `db:schema:dump` | Writes `db/schema.sql` with `pg_dump --schema-only`, without the lines that vary by machine (tool versions, `\restrict` keys), followed by the applied versions. |
+| `db:schema:load` | Loads `db/schema.sql` into an empty database with `psql`. Faster than replaying migrations for tests and CI. |
 
 ### Generators
 
@@ -60,7 +63,8 @@ All generators:
 
 | Command | Produces |
 |---|---|
-| `g model User name:string email:string:uniq age:int team:references` | `app/models/user.go`, `user_gen.go`, migration `create_users`, `user_test.go` |
+| `g models [-check] [dir]` | **Phase 2.** Regenerates `<dir>/models_gen.go` (default `app/models`): `All`, typed `<Model>Cols` and `<Model>Assoc`, and reflection-free scanners ([orm.md §4](orm.md#4-metadata-codegen-and-the-reflection-budget)). `-check` fails instead of writing when the file is stale. |
+| `g model User name:string email:string:uniq age:int team:references` | `app/models/user.go`, regenerated `models_gen.go`, migration `create_users`, `user_test.go` |
 | `g migration AddAgeToUsers age:int` | Timestamped migration. Name patterns `CreateX`, `AddYToX`, `RemoveYFromX`, `AddIndexToX` prefill the body, as in Rails. Regenerates `registry_gen.go`. |
 | `g controller Users index show [--api]` | Controller with the listed actions, routes inserted, views (full-stack), test |
 | `g resource Post title:string body:text` | model + migration + empty RESTful controller + `r.Resources("posts", ...)` |

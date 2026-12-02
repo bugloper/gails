@@ -13,3 +13,8 @@ String fragments (`Where("x > ?", v)`) stay available, are always parameterized,
 ## Consequences
 - Typos in typed predicates are compile errors. Column-vs-database mismatches are not. `db:check` covers them at runtime/CI. Docs state this exactly.
 - Details are in docs/orm.md.
+
+## Amendment (2026-12-02, Phase 2)
+- String fragments have their own methods: `WhereSQL("x > ?", v)` and `OrderSQL("title DESC")`. `Where` and `Order` take only typed conditions and orders, because one variadic `any` parameter accepting both would give up the compile-time checks. `OrderSQL` accepts only `column [ASC|DESC] [NULLS FIRST|LAST]` terms naming model columns (or `table.column`).
+- Generated code is one `models_gen.go` per models package, made by `gails generate models` (ADR-0011 amendment).
+- Generated scanners are checked against the reflection metadata when the model's metadata is built: every column must map to the field reflection expects. A model edited without regenerating fails with an "out of date" error instead of scanning into the wrong field. Layer 3 can therefore never silently disagree with layer 2.
