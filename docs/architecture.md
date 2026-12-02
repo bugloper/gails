@@ -243,8 +243,8 @@ func NewAPI(cfg config.Config, opts ...Option) *App // API profile
 | Default middleware: RequestID, Recover, Logger, SecureHeaders (API set), BodyLimit | ✓ | ✓ |
 | JSON binding, validation, problem+json errors | ✓ | ✓ |
 | Error rendering | problem+json always | HTML error pages for `Accept: text/html`, problem+json otherwise |
-| View engine (`view`) | ✗ not constructed. `c.Render` returns `ErrViewsDisabled` | ✓ |
-| Sessions + flash (`session`) | ✗ (`gails.WithSessions(...)` to opt in) | ✓ cookie store by default |
+| View engine (`view`, Phase 4) | ✗ not constructed. `c.Render` will return a descriptive error | ✓ |
+| Sessions + flash (`session`, Phase 4) | ✗ (an option will opt in) | ✓ cookie store by default |
 | CSRF (`http.CrossOriginProtection` + form tokens) | ✗. Token auth APIs don't need it. Opt in for cookie auth. | ✓ |
 | Asset serving + fingerprinting (`asset`) | ✗ | ✓ `/assets/*` |
 | Security headers | `nosniff`, `frame-ancestors 'none'`, no CSP needed for JSON | Full set including a default CSP |
@@ -343,27 +343,32 @@ func main() {
 ### Routes
 
 ```go
-func Routes(r *gails.Router, c *controllers.Set) {
-    r.Get("/", c.Home.Index).Name("root")
-    r.Get("/up", gails.HealthCheck) // Rails 7.1-style /up
+func Routes(app *gails.App, c *controllers.Set) {
+    app.Use(middleware.CORS(corsConfig))                       // root Use = global: runs before routing
+    app.Get("/", c.Home.Index).Name("root")
+    app.Get("/up", app.Health).Name("health")                  // Rails 7.1-style /up; 503 while draining
 
-    r.Resources("posts", c.Posts, func(r *gails.Router) {   // /posts, /posts/{id}
-        r.Resources("comments", c.Comments)                // /posts/{post_id}/comments
-    })
-    r.Resource("profile", c.Profile)                        // singular: /profile (no index, no id)
+    app.Resources("posts", c.Posts).                           // /posts, /posts/{id}
+        Nested(func(r *gails.Router) {
+            r.Resources("comments", c.Comments)                // /posts/{post_id}/comments
+        }).
+        Member(func(r *gails.Router) {
+            r.Post("/publish", c.Posts.Publish).Name("publish_post")
+        })
+    app.Resource("profile", c.Profile)                         // singular: /profile (no index, no id)
 
-    r.Namespace("api/v1", func(api *gails.Router) {         // path prefix + route-name prefix "api_v1_"
-        api.Use(middleware.RateLimit(100, time.Minute))
+    app.Namespace("api/v1", func(api *gails.Router) {          // path prefix + route-name prefix "api_v1_"
+        api.Use(middleware.RateLimit(middleware.RateLimitConfig{Requests: 100, Per: time.Minute}))
         api.Resources("users", c.APIUsers, gails.Only("index", "show"))
     })
 
-    r.Group(func(admin *gails.Router) {                      // middleware-only group, no prefix
+    app.Group("/admin", func(admin *gails.Router) {            // prefix may be "" for a middleware-only group
         admin.Use(auth.Require(c.Auth), authz.RequireRole("admin"))
-        admin.Get("/admin", c.Admin.Dashboard).Name("admin")
+        admin.Get("/", c.Admin.Dashboard).Name("admin")
     })
 
-    r.Get("/files/{path...}", c.Files.Show)                     // catch-all
-    r.Get("/users/{id:int}", c.Users.Show)                      // built-in constraint
+    app.Get("/files/{path...}", c.Files.Show)                  // catch-all
+    app.Get("/users/{id:int}", c.Users.Show)                   // constraints: int, uuid, or a regexp
 }
 ```
 
@@ -379,7 +384,7 @@ type Updater   interface { Update(*gails.Context) error }  // PATCH/PUT /posts/{
 type Destroyer interface { Destroy(*gails.Context) error } // DELETE /posts/{id}
 ```
 
-If a controller implements none of them, registration panics at boot with a precise message. The routes table and the `routes` command show exactly what got registered. Route names follow Rails (`posts`, `post`, `new_post`, `edit_post`, `post_comments`), and `r.URL("post", 42)` → `/posts/42`.
+If a controller implements none of them, registration panics at boot with a precise message. The routes table and the `routes` command show exactly what got registered. Route names follow Rails (`posts`, `post`, `new_post`, `edit_post`, `post_comments`), and `app.URL("post", 42)` → `/posts/42`. `gails.With(mws...)` applies middleware to one resource's routes.
 
 ### Controller
 
@@ -389,16 +394,19 @@ type PostsController struct {
 }
 
 func (pc PostsController) Index(c *gails.Context) error {
-    page := gails.PageFrom(c, 25)                            // ?page=&per_page= with caps
+    page, err := gails.PageFrom(c, 25)                       // ?page=&per_page=, clamped to MaxPerPage
+    if err != nil {
+        return err
+    }
     posts, err := orm.Query[models.Post](pc.DB).
         Where(models.PostCols.Published.Eq(true)).
         Order(models.PostCols.CreatedAt.Desc()).
-        Paginate(page).
+        Limit(page.Limit()).Offset(page.Offset()).
         All(c)                                                // *gails.Context is a context.Context
     if err != nil {
         return err                                            // central handler: ErrNotFound→404, etc.
     }
-    return c.JSON(http.StatusOK, serialize.Page(posts, page, serializers.Post))
+    return c.JSON(http.StatusOK, gails.Paginate(posts, page, total)) // {"data": [...], "meta": {...}}
 }
 
 func (pc PostsController) Create(c *gails.Context) error {
@@ -422,12 +430,15 @@ func (pc PostsController) Create(c *gails.Context) error {
 // Request
 c.Request() *http.Request         c.Param("id") string        c.ParamInt("id") (int64, error)
 c.Query("q") string               c.Header("X-Foo") string    c.Cookie("name") (*http.Cookie, error)
-gails.Bind[T](c) (T, error)       c.Logger() *slog.Logger     c.RequestID() string
+gails.Bind[T](c) (T, error)       gails.BindQuery[T](c)       c.Logger() *slog.Logger
+c.RequestID() string              c.RoutePattern() string     c.URL("post", 42) (string, error)
 // Response
 c.JSON(status, v) error           c.HTML(status, string) error   c.Text(status, string) error
-c.Render(status, "posts/index", data) error      // full-stack only
-c.Redirect(status, url) error     c.RedirectTo(status, "post", 42) error
-c.NoContent(status) error         c.File(path) error          c.Attachment(r io.ReadSeeker, name) error
+c.Render(status, "posts/index", data) error      // full-stack only, Phase 4
+c.Redirect(status, "/local") error              // refuses non-local targets (open-redirect guard)
+c.RedirectExternal(status, url) error           c.RedirectTo(status, "post", 42) error
+c.NoContent(status) error         c.File(path) error          c.Attachment(name, modtime, r) error
+c.SetCookie(*http.Cookie)         // Path=/, SameSite=Lax, Secure outside dev/test
 c.ResponseWriter() http.ResponseWriter
 // context.Context: Deadline/Done/Err/Value delegate to Request().Context()
 ```
@@ -448,13 +459,13 @@ The central error handler maps known sentinels (`orm.ErrNotFound`, `validate.Err
 
 ```go
 func TestCreatePost(t *testing.T) {
-    app := gailstest.New(t, testapp.Build)          // builds the real app with test config
-    db := gailstest.DB(t, app)                      // wraps the test in a rolled-back transaction
+    app := gailstest.New(t, build(testConfig))      // drives the real app in-process via httptest
+    db := gailstest.DB(t, app)                      // Phase 2: wraps the test in a rolled-back transaction
 
-    res := app.Post("/posts", gailstest.JSON{"title": "Hello", "body": "..."})
-    res.AssertStatus(t, http.StatusCreated)
-    res.AssertJSONPath(t, "$.title", "Hello")
-    gailstest.AssertCount[models.Post](t, db, 1)
+    app.Post("/posts", gailstest.JSON{"title": "Hello", "body": "..."}).
+        AssertStatus(http.StatusCreated).
+        AssertJSONPath("title", "Hello")
+    gailstest.AssertCount[models.Post](t, db, 1)    // Phase 2
 }
 ```
 

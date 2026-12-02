@@ -1,6 +1,6 @@
 # ADR-0009: ORM type safety through generics, cached metadata, and optional codegen
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Decision
 Three layers, each optional above the first:

@@ -1,6 +1,6 @@
 # ADR-0010: Own migration engine, Go DSL plus raw SQL
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Decision
 - A migration is a value `migrate.Migration{Version, Name, Up, Down func(*migrate.Builder)}`, or one using `m.SQL(...)` for raw SQL. Reversible helpers (`CreateTable`, `AddColumn`, `AddIndex`) derive `Down` automatically when it's omitted, like Rails `change`.

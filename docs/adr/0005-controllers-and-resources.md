@@ -1,6 +1,6 @@
 # ADR-0005: Controllers are plain structs; resources discover actions by interface
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Decision
 - A controller is any value with action methods. There's no required base type. Dependencies are struct fields, injected from a generated `controllers.New(...)`. There are no global singletons.
@@ -9,3 +9,6 @@
 
 ## Consequences
 - Misspelled action names (`Destory`) silently fail to register. Mitigation: `Resources` panics if *zero* actions match, `gails routes` shows what's registered, and the generators emit compile-time assertions (`var _ gails.Destroyer = PostsController{}`).
+
+## Amendment (2026-12-02, Phase 1)
+The resource middleware option is `gails.With(mws...)`, not `gails.Middleware(...)`: `gails.Middleware` is the middleware type alias. `With` applies to every route the resource registers. Resource handlers are listed under the controller's type name (`controllers.PostsController.Index`) by `routes`.

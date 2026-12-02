@@ -1,6 +1,6 @@
 # ADR-0014: Errors render as RFC 9457 problem details
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Decision
 - `problem.Error{Status, Title, Detail, Type, Fields map[string][]FieldError, Extensions}` implements `error`.

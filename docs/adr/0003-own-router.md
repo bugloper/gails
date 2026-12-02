@@ -1,6 +1,6 @@
 # ADR-0003: Own trie router instead of ServeMux
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Context
 Since Go 1.22, `ServeMux` supports methods and `{wildcards}`. It doesn't support named routes, reverse URL generation, route introspection, or constraints that fall through to the next candidate. It also can't report which pattern matched, along with its metadata, in a way a framework can use.

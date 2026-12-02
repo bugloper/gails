@@ -10,11 +10,11 @@ Every phase ends with the same gate:
 
 "Done" means implemented and tested. Nothing is marked done while it still has placeholders (brief rule 18).
 
-## Phase 0: Architecture (this document set) ← *we are here*
+## Phase 0: Architecture (this document set) ✅
 
-Deliverables: architecture.md, orm.md, cli.md, roadmap.md, and ADRs 0001–0014. **Exit: your review and the answers to the open questions.**
+Deliverables: architecture.md, orm.md, cli.md, roadmap.md, and ADRs 0001–0014. Reviewed and accepted 2026-12-02.
 
-## Phase 1: Foundation → a working API app
+## Phase 1: Foundation → a working API app ✅ (2026-12-02)
 
 | # | Work item | Package | Tests |
 |---|---|---|---|
@@ -32,7 +32,18 @@ Deliverables: architecture.md, orm.md, cli.md, roadmap.md, and ADRs 0001–0014.
 | 1.12 | Example `examples/todo-api`: in-memory store, `Resources`, validation, errors, pagination helper, tests | examples | integration |
 | 1.13 | Benchmarks: router lookup (static/param/deep), full request through default stack vs bare `net/http` handler (ns/op, allocs/op). No throughput claims yet. | `bench/` | — |
 
-Out of Phase 1: DB, CLI generators, views (the `Render` stub returns `ErrViewsDisabled` until Phase 4; it's documented and not claimed as a feature).
+Out of Phase 1: DB, CLI generators, views. `Context.Render` doesn't exist yet. It arrives with the view layer in Phase 4, instead of being stubbed now.
+
+**Phase 1 outcome:**
+- All 13 items are implemented.
+- `scripts/check.sh` passes gofmt, vet, staticcheck, `go test -race`, and depcheck.
+- `govulncheck` flags only standard-library advisories fixed in Go 1.26.5 and 1.26.6. The fix is a toolchain upgrade, not a code change.
+- Benchmarks are in `bench/results/2026-12-02-phase1.md`.
+
+**Deviations from the plan above:**
+- 1.10 has nothing to construct yet in full-stack mode beyond CSRF protection, browser headers, and HTML error pages. The test asserts that those aren't installed by `NewAPI`, and depcheck asserts that the API example links no full-stack package.
+- 1.13 benchmarks live in `bench/` inside the main module, since they need no third-party framework until the Phase 6 comparisons.
+- `Group` takes a path prefix (`Group("/admin", fn)`, `""` for none), matching the brief's example.
 
 ## Phase 2: Database and ORM → CRUD on Postgres
 

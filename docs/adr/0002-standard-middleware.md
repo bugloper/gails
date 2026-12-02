@@ -1,6 +1,6 @@
 # ADR-0002: Middleware is `func(http.Handler) http.Handler`
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Context
 Frameworks like Echo and Gin define their own middleware signature, which cuts them off from the net/http ecosystem (otelhttp, chi middleware, gorilla handlers). Our handlers return `error` (ADR-0004), which tempts us to make middleware return errors too.

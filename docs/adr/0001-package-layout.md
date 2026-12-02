@@ -1,6 +1,6 @@
 # ADR-0001: Root facade package plus capability packages
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Context
 The brief proposed about 40 packages (`core/application`, `core/lifecycle`, `database/connection`, ...). In Go, a package is a unit of API and of compilation. Splitting closely related types across packages forces exported internals and import cycles.

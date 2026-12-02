@@ -1,6 +1,6 @@
 # ADR-0007: Typed Go configuration and env vars; no TOML
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Decision
 - `config.Config` is a typed struct (Server, Database, Log, Security, ...) with defaults.

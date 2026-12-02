@@ -1,6 +1,6 @@
 # ADR-0011: Convention discovery happens at generate time, not at runtime
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Context
 Rails discovers models, migrations, and jobs by loading files. Go can't. The common Go workaround, `init()` self-registration into package globals, is global mutable state, depends on import side effects, and is hard to test in isolation.

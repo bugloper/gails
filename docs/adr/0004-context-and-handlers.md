@@ -1,6 +1,6 @@
 # ADR-0004: `func(*gails.Context) error` handlers; Context implements context.Context
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Context
 Returning errors from handlers removes the repeated "write error, return" pattern and centralizes error rendering. Spec examples pass the handler context straight into data calls (`Users.All(ctx)`).

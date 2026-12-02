@@ -1,6 +1,6 @@
 # ADR-0012: Dependency policy
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Decision
 - Core (root, middleware, problem, config, validate, orm, migrate, view, session, asset, gailstest, cmd/gails) may depend only on the standard library, `github.com/jackc/pgx/v5`, and `golang.org/x/crypto`.

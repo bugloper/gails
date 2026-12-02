@@ -1,6 +1,6 @@
 # ADR-0008: database/sql with the pgx v5 stdlib driver
 
-- Status: Proposed · Date: 2026-12-02
+- Status: Accepted · Date: 2026-12-02
 
 ## Context
 Native pgx (`pgxpool`) is faster and exposes Postgres features (COPY, LISTEN). `database/sql` is the common denominator for MySQL and SQLite later, and for any tooling users bring.
