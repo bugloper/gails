@@ -37,7 +37,7 @@ Out of Phase 1: DB, CLI generators, views. `Context.Render` doesn't exist yet. I
 **Phase 1 outcome:**
 - All 13 items are implemented.
 - `scripts/check.sh` passes gofmt, vet, staticcheck, `go test -race`, and depcheck.
-- `govulncheck` flags only standard-library advisories fixed in Go 1.26.5 and 1.26.6. The fix is a toolchain upgrade, not a code change.
+- `govulncheck` is clean once `go.mod` pins `toolchain go1.26.11`. The machine's go1.26.4 had standard-library advisories, and Go downloads the pinned toolchain automatically (`GOTOOLCHAIN=auto`).
 - Benchmarks are in `bench/results/2026-12-02-phase1.md`.
 
 **Deviations from the plan above:**
